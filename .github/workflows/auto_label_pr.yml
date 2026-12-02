@@ -1,0 +1,231 @@
+# Copyright 2023–2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# This workflow automatically adds a "pull ready" label to a PR that is not a draft and not from a fork, has
+# received at least 2 approving reviews and has a single commit. It doesn't wait for the checks: Copybara imports
+# the PR only after they pass. If the PR still has `skip-ci-tests` and no passing "All Required Tests Passed" run on
+# its head commit, it removes `skip-ci-tests` with GITHUB_TOKEN (which starts no duplicate label workflow) and
+# dispatches `ci_label_trigger.yml` (`workflow_dispatch` is exempted from GITHUB_TOKEN recursion blocking) to re-run
+# full CI. It does the same when someone adds "pull ready" by hand, e.g. a maintainer on a PR from a fork. After a
+# push, it removes a "pull ready" label that no longer applies. A PR that changes a dependency file of the TPU images
+# also gets the `run-e2e-test` label with "pull ready".
+
+name: Add Pull Ready Label
+
+on:
+  # zizmor: ignore[dangerous-triggers] Never checks out or executes PR code; only reads PR metadata,
+  # updates labels, and dispatches `ci_label_trigger.yml` via numeric PR IDs.
+  pull_request_target:
+    types: [labeled, synchronize, ready_for_review]
+  pull_request_review:
+    types: [submitted]
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: "Pull request number"
+        required: true
+        type: number
+
+permissions: {}
+
+jobs:
+  AddPullReady:
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      github.event.action != 'labeled' ||
+      github.event.label.name == 'pull ready'
+    permissions:
+      checks: read
+      actions: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Decide label updates
+        id: decide
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const pull_number = context.payload.pull_request?.number ?? Number(context.payload.inputs?.pull_number)
+            if (!Number.isInteger(pull_number) || pull_number <= 0) {
+              core.setFailed("No valid pull request number in event payload")
+              return
+            }
+
+            const query = `
+              query($owner: String!, $repo: String!, $pull_number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $pull_number) {
+                    reviewDecision
+                    isDraft
+                    isCrossRepository
+                    headRefOid
+                    commits { totalCount }
+                    labels(first: 100) { nodes { name } }
+                    files(first: 100) { nodes { path } }
+                    reviews(last: 100) {
+                      nodes {
+                        state
+                        author { login }
+                      }
+                    }
+                  }
+                }
+              }
+            `
+            const { repository: { pullRequest } } = await github.graphql(query, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number,
+            })
+
+            const labels = new Set(pullRequest.labels.nodes.map(l => l.name))
+            const hasSkipCi = labels.has('skip-ci-tests')
+            const hasPullReady = labels.has('pull ready')
+
+            const needsFullCi = async () => {
+              if (!hasSkipCi) return false
+              const runs = await github.paginate(github.rest.checks.listForRef, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: pullRequest.headRefOid,
+                check_name: 'All Required Tests Passed',
+                per_page: 100,
+              })
+              return !runs.some(r => r.status === 'completed' && r.conclusion === 'success')
+            }
+
+            const removeSkipCiAndTriggerFullCi = async () => {
+              for (let attempt = 1; attempt <= 5; attempt++) {
+                try {
+                  await github.rest.issues.removeLabel({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    issue_number: pull_number,
+                    name: 'skip-ci-tests',
+                  })
+                  break
+                } catch (error) {
+                  if (error.status === 404) {
+                    core.info(`"skip-ci-tests" is already gone from PR #${pull_number}`)
+                    if (attempt === 1) return
+                    break
+                  }
+                  if (attempt === 5) throw error
+                  core.info(`Attempt ${attempt} to remove "skip-ci-tests" failed (${error.message}); retrying.`)
+                  await new Promise(resolve => setTimeout(resolve, attempt * 10000))
+                }
+              }
+
+              for (let attempt = 1; attempt <= 5; attempt++) {
+                try {
+                  await github.rest.actions.createWorkflowDispatch({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    workflow_id: 'ci_label_trigger.yml',
+                    ref: context.payload.repository?.default_branch || 'main',
+                    inputs: {
+                      pull_number: String(pull_number),
+                      head_sha: pullRequest.headRefOid,
+                    },
+                  })
+                  core.info(`Removed "skip-ci-tests" from PR #${pull_number} and triggered full CI.`)
+                  return
+                } catch (error) {
+                  if (error.status === 404) {
+                    core.warning('Removed "skip-ci-tests", but ci_label_trigger.yml is not on the default branch yet; re-run CI manually.')
+                    return
+                  }
+                  if (attempt === 5) throw error
+                  core.info(`Attempt ${attempt} to dispatch ci_label_trigger.yml failed (${error.message}); retrying.`)
+                  await new Promise(resolve => setTimeout(resolve, attempt * 10000))
+                }
+              }
+            }
+
+            // Dependency files that the TPU images install. A PR that changes one gets "run-e2e-test" with "pull ready".
+            const tpuDepsFiles = [
+              'src/dependencies/requirements/generated_requirements/tpu-requirements.txt',
+              'src/dependencies/extra_deps/pre_train_github_deps.txt',
+              'src/dependencies/requirements/generated_requirements/tpu-post-train-requirements.txt',
+              'src/dependencies/extra_deps/post_train_github_deps.txt',
+            ]
+            const addRunE2eTestIfNeeded = async () => {
+              if (labels.has('run-e2e-test') || !pullRequest.files.nodes.some(f => tpuDepsFiles.includes(f.path))) return
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pull_number,
+                labels: ['run-e2e-test'],
+              })
+            }
+
+            // 1. Manual "pull ready" added (collaborator or maintainer on a fork PR):
+            //    run full CI first if not already green; Copybara waits on required_check_runs.
+            if (context.eventName === 'pull_request_target' && context.payload.action === 'labeled') {
+              if (!pullRequest.isDraft && await needsFullCi()) {
+                await removeSkipCiAndTriggerFullCi()
+              }
+              if (!pullRequest.isDraft) await addRunE2eTestIfNeeded()
+              return
+            }
+
+            const uniqueApprovers = new Set(
+              pullRequest.reviews.nodes.filter(r => r.state === 'APPROVED').map(r => r.author?.login).filter(Boolean)
+            )
+            const approved = pullRequest.reviewDecision === 'APPROVED' && uniqueApprovers.size >= 2
+            const singleCommit = pullRequest.commits.totalCount === 1
+            const autoEligible = !pullRequest.isDraft && !pullRequest.isCrossRepository && approved && singleCommit
+
+            // 2. New commit pushed: strip stale "pull ready" if PR is a fork, draft, unapproved, or >1 commit.
+            if (context.eventName === 'pull_request_target' && context.payload.action === 'synchronize' && hasPullReady && !autoEligible) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: pull_number,
+                  name: 'pull ready',
+                })
+                core.info('Removed stale "pull ready" after new push')
+              } catch (error) {
+                // Someone else removed it in the meantime.
+                if (error.status !== 404) throw error
+                core.info('"pull ready" is already gone')
+              }
+              return
+            }
+
+            if (!autoEligible) {
+              if (approved && !singleCommit) {
+                core.setFailed('Not adding pull ready because the PR has more than one commit. Please squash your commits.')
+              } else {
+                core.info(`PR not auto-eligible (draft=${pullRequest.isDraft}, fork=${pullRequest.isCrossRepository}, approvals=${uniqueApprovers.size}, commits=${pullRequest.commits.totalCount})`)
+              }
+              return
+            }
+
+            // 3. Auto-eligible (2 approvals + 1 commit): add "pull ready" and trigger full CI if needed.
+            if (!hasPullReady) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pull_number,
+                labels: ['pull ready'],
+              })
+            }
+            if (await needsFullCi()) {
+              await removeSkipCiAndTriggerFullCi()
+            }
+            await addRunE2eTestIfNeeded()
